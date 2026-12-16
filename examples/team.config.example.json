@@ -1,0 +1,121 @@
+{
+  "workspace_roots": [
+    "~/projects"
+  ],
+  "runtime_root": "~/.agent-team",
+
+  "models": {
+    "worker": {
+      "label": "Codex worker",
+      "backend": "codex",
+      "upstream": "gpt-5-codex",
+      "can_tools": true,
+      "default_roles": ["labor"],
+      "notes": "Codex CLI; edits files inside the task copy"
+    },
+    "planner": {
+      "label": "Codex planner",
+      "backend": "codex",
+      "upstream": "gpt-5",
+      "can_tools": true,
+      "default_roles": ["lead", "think"],
+      "notes": "Codex CLI, read-only"
+    },
+    "reviewer": {
+      "label": "Claude reviewer",
+      "backend": "claude",
+      "upstream": "sonnet",
+      "can_tools": true,
+      "default_roles": ["think"],
+      "notes": "Claude Code CLI, read-only unless role=labor"
+    },
+    "member-a": {
+      "label": "OpenAI-compatible model A",
+      "backend": "http",
+      "upstream": "your-model-a",
+      "can_tools": true,
+      "default_roles": ["member"],
+      "notes": "Any OpenAI-compatible /chat/completions endpoint"
+    },
+    "member-b": {
+      "label": "OpenAI-compatible model B",
+      "backend": "http",
+      "upstream": "your-model-b",
+      "can_tools": true,
+      "default_roles": ["member"],
+      "base_url": "https://api.example.org/v1",
+      "api_key_env": "MEMBER_B_API_KEY",
+      "notes": "Per-model base_url / api_key_env override the backend defaults"
+    }
+  },
+
+  "defaults": {
+    "lead": "planner",
+    "think": "reviewer",
+    "member": "member-a",
+    "labor": "worker"
+  },
+  "fallback": {
+    "planner": "reviewer"
+  },
+  "blocked_models": [],
+
+  "backends": {
+    "codex": {
+      "command": "codex",
+      "bin_dir": null,
+      "labor_sandbox": "workspace-write",
+      "readonly_sandbox": "read-only",
+      "default_effort": "high",
+      "extra_args": []
+    },
+    "claude": {
+      "command": "claude",
+      "args_prefix": [],
+      "readonly_tools": "Read,Grep,Glob",
+      "labor_tools": "Read,Grep,Glob,Edit,Write",
+      "labor_permission_mode": "acceptEdits",
+      "setting_sources": "user"
+    },
+    "http": {
+      "base_url": "https://api.example.com/v1",
+      "api_key_env": "AGENT_TEAM_HTTP_API_KEY",
+      "api_key_file": null,
+      "api_key_file_entry": null,
+      "headers": {},
+      "task_headers": false,
+      "max_turns": 8
+    }
+  },
+
+  "copy": {
+    "skip_dirs": [".git", "node_modules"],
+    "max_files": 2000,
+    "max_bytes": 52428800,
+    "max_file_bytes": 200000
+  },
+
+  "router": {
+    "start_with_bridge": false,
+    "host": "127.0.0.1",
+    "port": 3090,
+    "upstream": "",
+    "local_models": {
+      "claude-local": { "claude_model": "sonnet", "lead": false },
+      "claude-lead": { "claude_model": "opus", "lead": true }
+    },
+    "lead_handoff": {
+      "models": [],
+      "claude_model": null
+    },
+    "lead_protocol": null,
+    "mcp_config": null,
+    "claude": {
+      "command": "claude",
+      "args_prefix": [],
+      "allowed_tools": "Read,Grep,Glob,mcp__agent-team",
+      "permission_mode": "default",
+      "setting_sources": "user"
+    }
+  }
+}

@@ -1,0 +1,33 @@
+# Local configuration (copy from examples/ and keep private)
+/team.config.json
+/lead-protocol.md
+/mcp.json
+/.mcp.json
+*.local.json
+
+# Runtime data (tasks, ledger, router sessions) if runtime_root is set inside the repo
+/.agent-team/
+/.team/
+mcp.generated.json
+
+# Backups and editor leftovers
+*.bak
+*.bak_*
+*.orig
+*.tmp
+*.tmp-*
+*~
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key

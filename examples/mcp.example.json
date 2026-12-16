@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-team": {
+      "command": "node",
+      "args": ["/absolute/path/to/agent-team/bridge.cjs"],
+      "env": {
+        "AGENT_TEAM_CONFIG": "/absolute/path/to/agent-team/team.config.json"
+      }
+    }
+  }
+}
