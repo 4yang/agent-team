@@ -1,6 +1,6 @@
 {
   "name": "agent-team",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP bridge that lets a lead agent dispatch, review and apply work done by Codex, Claude Code and OpenAI-compatible models in isolated task copies.",
   "license": "Apache-2.0",
   "private": true,
@@ -14,12 +14,15 @@
     "router.cjs",
     "claude-channel.cjs",
     "lib/",
+    "tools/",
+    "scripts/",
     "examples/",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check bridge.cjs && node --check runner.cjs && node --check router.cjs && node --check claude-channel.cjs && node --check lib/config.cjs && node --check lib/store.cjs && node --check lib/paths.cjs && node --check lib/exec.cjs",
+    "check": "node --check bridge.cjs && node --check runner.cjs && node --check router.cjs && node --check claude-channel.cjs && node --check lib/config.cjs && node --check lib/store.cjs && node --check lib/paths.cjs && node --check lib/exec.cjs && node --check tools/wait.cjs",
     "test": "node --test",
     "router": "node router.cjs"
   },

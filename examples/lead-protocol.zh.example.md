@@ -13,6 +13,9 @@
 - 派活后用 team_status 的 wait_seconds 等待结果，不要空转轮询。
 - 劳力交回后先用 team_result 看 diff 和验收输出，确认无误再 team_apply；不合格就返工。
 - 用 team_review 记录验收结论和遗留问题。
+- 不要长时间干等：同一轮里累计等待约 3 分钟任务还没完，就先汇报进度并结束本轮（配置 `status.wait_budget_seconds` 可由代码强制）。
+- 返回里带 `waiting_for` 说明它在排队等占着同一写域的前一单，会自动开跑；状态 `interrupted` 表示执行进程已经没了，需要重派。
+- 交付物要给程序读的，声明 `output_format`（json/jsonl/md）和 `required_fields`，派活桥会检查并把不合格的交付打回重做一次。
 - 不要相信口头完成，以 diff、命令输出和测试结果为准。
 - 自己跑验收命令时不要写 `cd X && ...`；当前目录已经是工作目录，直接用相对路径跑。
 

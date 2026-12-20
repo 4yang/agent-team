@@ -459,6 +459,15 @@ if (require.main === module) {
     if (server) {
       const address = server.address();
       console.error("ell-router listening on http://" + address.address + ":" + address.port);
+      // 路由重启后，把仍有未过期定时的常驻群主会话接回来（见 claude-channel.cjs revivePersistent）。
+      if (config.current().router.persistent_lead) setTimeout(() => {
+        try {
+          const revived = require("./claude-channel.cjs").revivePersistent();
+          if (revived && revived.length) console.error("ell-router revived " + revived.length + " persistent lead session(s)");
+        } catch (error) {
+          console.error("ell-router failed to revive persistent leads: " + (error && error.message ? error.message : String(error)));
+        }
+      }, 3000);
     }
   });
 }

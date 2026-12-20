@@ -13,6 +13,7 @@ fs.mkdirSync(workspace, { recursive: true });
 fs.mkdirSync(runtime, { recursive: true });
 
 const leadProtocol = path.join(__dirname, "..", "..", "examples", "lead-protocol.example.md");
+const fakeCli = path.join(base, "bin", "fake-cli.cjs");
 const fakeClaude = path.join(base, "bin", process.platform === "win32" ? "claude.exe" : "claude");
 
 const config = {
@@ -24,7 +25,8 @@ const config = {
     alpha: { backend: "http", upstream: "test-http-alpha", default_roles: ["member"] },
     beta: { backend: "http", upstream: "test-http-beta" },
     gamma: { backend: "codex", upstream: "test-codex-gamma" },
-    hidden: { backend: "claude", upstream: "test-hidden" }
+    hidden: { backend: "claude", upstream: "test-hidden" },
+    executor: { backend: "http", upstream: "test-http-executor", cli_model: "test-exec-model", default_roles: ["member"] }
   },
   blocked_models: ["hidden"],
   defaults: { lead: "reviewer", think: "reviewer", member: "alpha", labor: "worker" },
@@ -32,9 +34,13 @@ const config = {
   backends: {
     codex: { bin_dir: path.join(base, "codex-bin-missing") },
     claude: { command: fakeClaude },
-    http: { base_url: "http://127.0.0.1:9/v1", api_key_env: "AGENT_TEAM_TEST_KEY" }
+    http: { base_url: "http://127.0.0.1:9/v1", api_key_env: "AGENT_TEAM_TEST_KEY" },
+    // 命令行执行器：测试里用 node 跑一个假脚本（见 tests/cli-executor.test.cjs）。
+    cli: { command: process.execPath, args: [fakeCli, "-p", "--model", "{model}", "--output-format", "json"], preface: "test preface" }
   },
   router: {
+    persistent_lead: true,
+    persistent_require_client_session: false,
     upstream: "http://127.0.0.1:9",
     local_models: {
       "local-sonnet": { claude_model: "sonnet", lead: false },
@@ -46,12 +52,17 @@ const config = {
   }
 };
 
+fs.mkdirSync(path.dirname(fakeCli), { recursive: true });
+fs.writeFileSync(fakeCli, "process.stdin.resume();\n", "utf8");
+
 const configFile = path.join(base, "team.config.json");
 fs.writeFileSync(configFile, JSON.stringify(config, null, 2), "utf8");
 process.env.AGENT_TEAM_CONFIG = configFile;
+// 账本也放进临时目录，测试不会碰任何真实账本。
+process.env.AGENT_TEAM_LEDGER = path.join(runtime, "ledger.jsonl");
 
 process.on("exit", () => {
   try { fs.rmSync(base, { recursive: true, force: true }); } catch {}
 });
 
-module.exports = { base, workspace, runtime, configFile, fakeClaude, leadProtocol };
+module.exports = { base, workspace, runtime, configFile, fakeClaude, fakeCli, leadProtocol };

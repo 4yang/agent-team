@@ -35,6 +35,18 @@ test("config resolves runtime paths from the config file, not from personal path
   assert.equal(cfg.router.start_with_bridge, false);
 });
 
+
+
+test("public config defaults persistent lead to false", () => {
+  const configModule = require("../lib/config.cjs");
+  const raw = JSON.parse(fs.readFileSync(setup.configFile, "utf8"));
+  delete raw.router.persistent_lead;
+  delete raw.router.persistent_require_client_session;
+  const file = path.join(setup.base, "public-default-config.json");
+  fs.writeFileSync(file, JSON.stringify(raw), "utf8");
+  assert.equal(configModule.load(file).router.persistent_lead, false);
+  assert.equal(configModule.load(file).router.persistent_require_client_session, true);
+});
 test("path containment uses path semantics instead of lowercase prefix matching", () => {
   const base = path.join(setup.workspace, "proj");
   assert.equal(paths.isInside(path.join(base, "a", "b.txt"), base), true);
@@ -156,6 +168,8 @@ test("fallback preserves primary_error in status log and ledger", async () => {
     assert.match(fs.readFileSync(path.join(task.dir, "log.txt"), "utf8"), /codex executable not found/);
     const ledger = fs.readFileSync(cfg.paths.ledger, "utf8").split(/\r?\n/).filter(Boolean).map(JSON.parse).filter((item) => item.task_id === id).at(-1);
     assert.match(ledger.primary_error, /codex executable not found/);
+    const entries = fs.readFileSync(cfg.paths.ledger, "utf8").split(/\r?\n/).filter(Boolean).map(JSON.parse).filter((item) => item.task_id === id);
+    assert.ok(entries.some((item) => item.status === "failed" && item.model === "fail"));
   } finally {
     delete cfg.models.fail;
     delete cfg.models.fail2;
@@ -262,7 +276,7 @@ test("queue: queued labor task occupies write_domain", () => {
 test("store taskDir rejects traversal ids", () => {
   assert.throws(() => store.taskDir(".."), /invalid task id/);
   assert.throws(() => store.taskDir("../evil"), /invalid task id/);
-  assert.throws(() => store.taskDir("t-20261216-000000-0000/../evil"), /invalid task id/);
+  assert.throws(() => store.taskDir("t-20300101-000000-0000/../evil"), /invalid task id/);
 });
 
 test("buildPrompt read-only role asks for final reply, not result.md", () => {
@@ -366,4 +380,43 @@ test("apply rolls back earlier files when a later copy fails", (t) => {
   } finally {
     fs.chmodSync(path.join(workdir, "b.txt"), 0o666);
   }
+});
+
+
+test("apply can write real result.md and PATHMAP.json source files", () => {
+  const workdir = path.join(root, "reserved-source");
+  fs.mkdirSync(workdir, { recursive: true });
+  fs.writeFileSync(path.join(workdir, "result.md"), "old-result\n", "utf8");
+  fs.writeFileSync(path.join(workdir, "PATHMAP.json"), "old-map\n", "utf8");
+  const card = { goal: "g", acceptance: "a", role: "labor", model: "worker", workdir, write_domain: ["result.md", "PATHMAP.json"] };
+  const id = store.createTask(card);
+  runner.copyInputs(card, id);
+  const taskDir = store.taskDir(id);
+  const map = JSON.parse(fs.readFileSync(path.join(taskDir, "ws", "PATHMAP.json"), "utf8"));
+  const resultWs = Object.entries(map).find(([, original]) => original === "result.md")[0];
+  const mapWs = Object.entries(map).find(([, original]) => original === "PATHMAP.json")[0];
+  fs.writeFileSync(path.join(taskDir, "ws", resultWs), "new-result\n", "utf8");
+  fs.writeFileSync(path.join(taskDir, "ws", mapWs), "new-map\n", "utf8");
+  store.updateStatus(id, { status: "done", changed_files: ["result.md", "PATHMAP.json"] });
+  const applied = bridge.apply({ task_id: id });
+  assert.equal(applied.applied, true);
+  assert.equal(fs.readFileSync(path.join(workdir, "result.md"), "utf8"), "new-result\n");
+  assert.equal(fs.readFileSync(path.join(workdir, "PATHMAP.json"), "utf8"), "new-map\n");
+});
+
+test("cli apply rejects a tampered task PATHMAP", async () => {
+  const workdir = path.join(root, "tampered-pathmap");
+  fs.mkdirSync(workdir, { recursive: true });
+  fs.writeFileSync(path.join(workdir, "target.txt"), "original\n", "utf8");
+  const card = { goal: "g", acceptance: "a", role: "member", model: "executor", workdir, write_domain: ["target.txt"] };
+  const id = store.createTask(card);
+  runner.copyInputs(card, id);
+  const taskDir = store.taskDir(id);
+  fs.writeFileSync(path.join(taskDir, "ws", "target.txt"), "changed\n", "utf8");
+  fs.appendFileSync(path.join(taskDir, "ws", "PATHMAP.json"), "tampered\n", "utf8");
+  store.updateStatus(id, { status: "done", changed_files: ["target.txt"] });
+  const applied = bridge.apply({ task_id: id });
+  assert.equal(applied.applied, false);
+  assert.match(applied.error, /PATHMAP/);
+  assert.equal(fs.readFileSync(path.join(workdir, "target.txt"), "utf8"), "original\n");
 });

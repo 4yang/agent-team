@@ -37,6 +37,15 @@
       "default_roles": ["member"],
       "notes": "Any OpenAI-compatible /chat/completions endpoint"
     },
+    "executor": {
+      "label": "CLI-executor model",
+      "backend": "http",
+      "upstream": "your-model-c",
+      "cli_model": "your-model-c",
+      "can_tools": true,
+      "default_roles": ["member"],
+      "notes": "cli_model takes precedence over backend/upstream and runs through backends.cli in the task copy; it is a trusted unsandboxed process, so use only with a controlled executable"
+    },
     "member-b": {
       "label": "OpenAI-compatible model B",
       "backend": "http",
@@ -77,6 +86,11 @@
       "labor_permission_mode": "acceptEdits",
       "setting_sources": "user"
     },
+    "cli": {
+      "command": "",
+      "args": ["-p", "--model", "{model}", "--output-format", "json"],
+      "preface": ""
+    },
     "http": {
       "base_url": "https://api.example.com/v1",
       "api_key_env": "AGENT_TEAM_HTTP_API_KEY",
@@ -88,6 +102,11 @@
     }
   },
 
+  "status": {
+    "max_wait_seconds": 600,
+    "wait_budget_seconds": 0
+  },
+
   "copy": {
     "skip_dirs": [".git", "node_modules"],
     "max_files": 2000,
@@ -97,6 +116,8 @@
 
   "router": {
     "start_with_bridge": false,
+    "persistent_lead": false,
+    "persistent_require_client_session": true,
     "host": "127.0.0.1",
     "port": 3090,
     "upstream": "",

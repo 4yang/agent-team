@@ -73,8 +73,10 @@ function makeChild(options = {}) {
   const stdin = new EventEmitter();
   stdin.chunks = [];
   stdin.ended = false;
+  const onWrite = options.onWrite || null;
   stdin.write = (chunk) => {
     stdin.chunks.push(String(chunk));
+    if (onWrite) onWrite(child, stdin, String(chunk));
     return true;
   };
   stdin.end = (chunk) => {
@@ -344,12 +346,13 @@ test("anthropic SSE emits ordered events and passes lead protocol to --append-sy
   const fake = (cmd, args, options) => {
     const child = makeChild({
       pid: 5002,
-      script: (c) => setImmediate(() => {
+      onWrite: (c) => setImmediate(() => {
         finishChild(c, [
           { type: "system", subtype: "init", session_id: "sess-anthropic-1" },
           { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "A" }] } },
           { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "mcp__agent-team__team_dispatch", input: { models: ["alpha", "beta", "gamma"], goal, role: "member" } }] } },
           { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "B" }] } },
+          { type: "result", subtype: "success", session_id: "sess-anthropic-1" },
         ], 0);
       }),
     });
@@ -846,5 +849,211 @@ test("scrub removes secrets from returned error detail", async () => {
     assert.equal(text.includes("supersecret"), false);
     assert.ok(text.includes("***"));
     assert.equal(channel.scrubSecrets("api_key: secretvalue123").includes("secretvalue123"), false);
+  });
+});
+
+test("stream emits progress after idle interval", async () => {
+  const oldProgress = process.env.ELL_CLAUDE_PROGRESS_MS;
+  const oldKeepalive = process.env.ELL_CLAUDE_KEEPALIVE_MS;
+  process.env.ELL_CLAUDE_PROGRESS_MS = "20";
+  process.env.ELL_CLAUDE_KEEPALIVE_MS = "5";
+  try {
+    let child;
+    await withSpawn(() => {
+      child = makeChild({ pid: 9401 });
+      return child;
+    }, async () => {
+      const res = makeRes();
+      const promise = channel.runClaude({ model: "sonnet", lead: false, protocol: "openai", stream: true,
+        body: { messages: [{ role: "user", content: "idle" }] }, publicModel: "claude-sonnet-local",
+        sessionFile: path.join(tmpRoot, "progress-sessions.json") }, {}, res);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      child.emit("close", 0, null);
+      await promise;
+      assert.match(res.text(), /仍在处理，已用 \d+ 分钟；最近一步：思考中/);
+    });
+  } finally {
+    if (oldProgress === undefined) delete process.env.ELL_CLAUDE_PROGRESS_MS; else process.env.ELL_CLAUDE_PROGRESS_MS = oldProgress;
+    if (oldKeepalive === undefined) delete process.env.ELL_CLAUDE_KEEPALIVE_MS; else process.env.ELL_CLAUDE_KEEPALIVE_MS = oldKeepalive;
+  }
+});
+
+test("result line finishes stream and non-stream responses without killing child", async () => {
+  for (const stream of [false, true]) {
+    let child;
+    await withSpawn(() => {
+      child = makeChild({ pid: 0, script: (c) => setImmediate(() => {
+        c.stdout.emit("data", Buffer.from(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "result-text" }] } }) + "\n"));
+        c.stdout.emit("data", Buffer.from(JSON.stringify({ type: "result", session_id: "result-session" }) + "\n"));
+      }) });
+      return child;
+    }, async () => {
+      const res = makeRes();
+      await Promise.race([
+        channel.runClaude({ model: "sonnet", lead: false, protocol: "openai", stream,
+          body: { messages: [{ role: "user", content: stream ? "result-stream" : "result-json" }] },
+          publicModel: "claude-sonnet-local", sessionFile: path.join(tmpRoot, "result-" + stream + ".json") }, {}, res),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("result did not finish")), 1000)),
+      ]);
+      assert.equal(res.ended, true);
+      assert.equal(child.killed, undefined);
+      assert.match(res.text(), /result-text/);
+    });
+  }
+});
+
+test("exit without close finishes after configurable grace period", async () => {
+  const oldGrace = process.env.ELL_CLAUDE_EXIT_GRACE_MS;
+  process.env.ELL_CLAUDE_EXIT_GRACE_MS = "50";
+  try {
+    await withSpawn(() => makeChild({ pid: 0, script: (c) => setImmediate(() => {
+      c.stdout.emit("data", Buffer.from(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "exit-text" }] } }) + "\n"));
+      c.emit("exit", 0);
+    }) }), async () => {
+      const res = makeRes();
+      await channel.runClaude({ model: "sonnet", lead: false, protocol: "openai", stream: false,
+        body: { messages: [{ role: "user", content: "exit-only" }] }, publicModel: "claude-sonnet-local",
+        sessionFile: path.join(tmpRoot, "exit-only.json") }, {}, res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.json().choices[0].message.content, "exit-text");
+    });
+  } finally {
+    if (oldGrace === undefined) delete process.env.ELL_CLAUDE_EXIT_GRACE_MS; else process.env.ELL_CLAUDE_EXIT_GRACE_MS = oldGrace;
+  }
+});
+
+test("close after result does not duplicate response", async () => {
+  let child;
+  await withSpawn(() => {
+    child = makeChild({ pid: 0, script: (c) => setImmediate(() => {
+      c.stdout.emit("data", Buffer.from(JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "once" }] } }) + "\n"));
+      c.stdout.emit("data", Buffer.from(JSON.stringify({ type: "result", session_id: "once-session" }) + "\n"));
+      setImmediate(() => c.emit("close", 0));
+    }) });
+    return child;
+  }, async () => {
+    const res = makeRes();
+    await channel.runClaude({ model: "sonnet", lead: false, protocol: "openai", stream: false,
+      body: { messages: [{ role: "user", content: "close-after-result" }] }, publicModel: "claude-sonnet-local",
+      sessionFile: path.join(tmpRoot, "close-after-result.json") }, {}, res);
+    const first = res.text();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(res.text(), first);
+    assert.equal((res.text().match(/once/g) || []).length, 1);
+  });
+});
+
+test("idle progress note reports no new activity", async () => {
+  const oldProgress = process.env.ELL_CLAUDE_PROGRESS_MS;
+  const oldKeepalive = process.env.ELL_CLAUDE_KEEPALIVE_MS;
+  const oldIdle = process.env.ELL_CLAUDE_IDLE_NOTE_MS;
+  process.env.ELL_CLAUDE_PROGRESS_MS = "10";
+  process.env.ELL_CLAUDE_KEEPALIVE_MS = "5";
+  process.env.ELL_CLAUDE_IDLE_NOTE_MS = "10";
+  try {
+    let child;
+    await withSpawn(() => { child = makeChild({ pid: 0 }); return child; }, async () => {
+      const res = makeRes();
+      const pending = channel.runClaude({ model: "sonnet", lead: false, protocol: "openai", stream: true,
+        body: { messages: [{ role: "user", content: "idle-note" }] }, publicModel: "claude-sonnet-local",
+        sessionFile: path.join(tmpRoot, "idle-note.json") }, {}, res);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      child.emit("close", 0);
+      await pending;
+      assert.match(res.text(), /没有新动作/);
+    });
+  } finally {
+    if (oldProgress === undefined) delete process.env.ELL_CLAUDE_PROGRESS_MS; else process.env.ELL_CLAUDE_PROGRESS_MS = oldProgress;
+    if (oldKeepalive === undefined) delete process.env.ELL_CLAUDE_KEEPALIVE_MS; else process.env.ELL_CLAUDE_KEEPALIVE_MS = oldKeepalive;
+    if (oldIdle === undefined) delete process.env.ELL_CLAUDE_IDLE_NOTE_MS; else process.env.ELL_CLAUDE_IDLE_NOTE_MS = oldIdle;
+  }
+});
+
+function withLeadImageDir(name, fn) {
+  const previous = process.env.ELL_LEAD_IMAGE_DIR;
+  const dir = path.join(tmpRoot, name);
+  process.env.ELL_LEAD_IMAGE_DIR = dir;
+  try { return fn(dir); }
+  finally {
+    if (previous === undefined) delete process.env.ELL_LEAD_IMAGE_DIR;
+    else process.env.ELL_LEAD_IMAGE_DIR = previous;
+  }
+}
+
+test("OpenAI data URL image is saved and represented by its path", () => {
+  withLeadImageDir("lead-image-openai", (dir) => {
+    const bytes = Buffer.from("openai image bytes");
+    const url = "data:image/png;base64," + bytes.toString("base64");
+    const text = channel.extractConversation({ messages: [{ role: "user", content: [{ type: "input_text", text: "看图" }, { type: "image_url", image_url: { url } }] }] }).latestUser;
+    const name = crypto.createHash("sha1").update(bytes).digest("hex").slice(0, 16) + ".png";
+    assert.equal(text, "看图\n[图片已存为文件，请用 Read 工具查看：" + path.join(dir, name).replace(/\\/g, "/") + "]");
+    assert.deepEqual(fs.readFileSync(path.join(dir, name)), bytes);
+  });
+});
+
+test("Anthropic base64 image is saved with media type extension", () => {
+  withLeadImageDir("lead-image-anthropic", (dir) => {
+    const bytes = Buffer.from("anthropic image bytes");
+    const text = channel.extractConversation({ messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: bytes.toString("base64") } }] }] }).latestUser;
+    const name = crypto.createHash("sha1").update(bytes).digest("hex").slice(0, 16) + ".jpg";
+    assert.equal(text, "[图片已存为文件，请用 Read 工具查看：" + path.join(dir, name).replace(/\\/g, "/") + "]");
+    assert.deepEqual(fs.readFileSync(path.join(dir, name)), bytes);
+  });
+});
+
+test("same image produces stable text and one file across calls and fingerprints", () => {
+  withLeadImageDir("lead-image-stable", (dir) => {
+    const bytes = Buffer.from("same image");
+    const content = [{ type: "input_image", image_url: "data:image/webp;base64," + bytes.toString("base64") }];
+    const firstBody = { messages: [{ role: "user", content }, { role: "user", content: "当前问题" }] };
+    const secondBody = { messages: [{ role: "user", content }, { role: "user", content: "当前问题" }] };
+    const firstText = channel.extractConversation(firstBody).entries[0].text;
+    const secondText = channel.extractConversation(secondBody).entries[0].text;
+    assert.equal(firstText, secondText);
+    assert.equal(channel.computeHistoryFingerprint("sonnet", firstBody), channel.computeHistoryFingerprint("sonnet", secondBody));
+    assert.equal(fs.readdirSync(dir).length, 1);
+  });
+});
+
+test("http image URL is represented as a link without downloading", () => {
+  withLeadImageDir("lead-image-url", (dir) => {
+    const url = "https://example.test/image.png?token=abc";
+    const text = channel.extractConversation({ messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url } }] }] }).latestUser;
+    assert.equal(text, "[图片链接：" + url + "]");
+    assert.equal(fs.existsSync(dir), false);
+  });
+});
+
+test("invalid base64 image does not throw", () => {
+  withLeadImageDir("lead-image-invalid", () => {
+    assert.doesNotThrow(() => {
+      const text = channel.extractConversation({ messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "%%%bad-base64%%%" } }] }] }).latestUser;
+      assert.equal(text, "[图片无法保存：base64 格式无效]");
+    });
+  });
+});
+
+test("mixed text and image blocks retain their original order", () => {
+  withLeadImageDir("lead-image-order", () => {
+    const bytes = Buffer.from("ordered image");
+    const body = { messages: [{ role: "user", content: [
+      { type: "text", text: "前文" },
+      { type: "image_url", image_url: { url: "data:image/gif;base64," + bytes.toString("base64") } },
+      { type: "input_text", text: "后文" },
+    ] }] };
+    const text = channel.extractConversation(body).latestUser;
+    assert.ok(text.startsWith("前文\n[图片已存为文件，请用 Read 工具查看："));
+    assert.ok(text.endsWith("\n后文"));
+    assert.ok(text.indexOf("前文") < text.indexOf("[图片已存为文件"));
+    assert.ok(text.indexOf("[图片已存为文件") < text.indexOf("后文"));
+  });
+});
+
+test("image larger than 20 MB is not saved", () => {
+  withLeadImageDir("lead-image-large", (dir) => {
+    const encoded = "A".repeat(Math.ceil((20 * 1024 * 1024 + 1) * 4 / 3));
+    const text = channel.extractConversation({ messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: encoded } }] }] }).latestUser;
+    assert.equal(text, "[图片过大未保存：约 21 MB]");
+    assert.equal(fs.existsSync(dir), false);
   });
 });

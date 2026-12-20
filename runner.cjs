@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
+const { StringDecoder } = require("node:string_decoder");
 const store = require("./lib/store.cjs");
 const { canonicalPath, isInside, insideAny, sameName } = require("./lib/paths.cjs");
 const exec = require("./lib/exec.cjs");
@@ -11,6 +12,13 @@ const exec = require("./lib/exec.cjs");
 const cfg = store.config;
 const SECRET = /-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|mkt_|ghp_)[\w-]{12,}|Bearer\s+[\w.-]{12,}|(?:password|access_token|api_key|apiKey|secret|admin_token)["']?\s*[:=]\s*["'][^"']{8,}/i;
 const EXCLUDED = new Set(["result.md", "PATHMAP.json"]);
+
+function scrubSecrets(text) {
+  let out = String(text == null ? "" : text);
+  out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "***");
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._~+\/-]{8,}=*/gi, "Bearer ***");
+  return out.replace(/\b(token|password|passwd|pwd|secret|api[_-]?key)(["']?\s*[:=]\s*["']?)([^\s'",;]+)/gi, (match, key, sep) => key + sep + "***");
+}
 const JS_EXTENSIONS = new Set([".js", ".cjs", ".mjs"]);
 
 function fail(message) {
@@ -35,9 +43,9 @@ function safeAbsAny(file, roots) {
   return actual;
 }
 
+// 文件哈希（流式）：超过 2 GiB 的文件整体 readFileSync 会抛错，导致整单失败。
 function sha(file) {
-  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return null;
-  return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  return store.fileSha256(file);
 }
 
 // 递归列文件；skipDir 返回 true 的目录整棵跳过（不进入，省掉 node_modules 这类大目录的遍历）。
@@ -63,6 +71,9 @@ function copyInputs(card, id) {
   const task = store.taskDir(id);
   const ws = path.join(task, "ws");
   const base = path.join(task, "base");
+  const status = store.readJson(path.join(task, "status.json"), {});
+  // Reuse the first snapshot on retries; never rehash a possibly changed workdir.
+  if (fs.existsSync(path.join(base, "PATHMAP.json")) && Object.prototype.hasOwnProperty.call(status, "original_hashes")) return;
   const maps = {};
   const hashes = {};
   const entries = [];
@@ -74,7 +85,6 @@ function copyInputs(card, id) {
       if (fs.existsSync(source)) sources.push(...listFiles(source));
     }
   } else {
-    // 只读角色会把工作目录整份复制进副本：设上限并早失败，免得把整个仓库拷进来后卡死。
     let total = 0;
     for (const file of listFiles(card.workdir, skipForCopy)) {
       const size = fs.statSync(file).size;
@@ -86,9 +96,14 @@ function copyInputs(card, id) {
       }
     }
   }
+  const reserved = (value) => {
+    const normalized = String(value).replaceAll("\\", "/");
+    return normalized === "result.md" || normalized === "PATHMAP.json" || normalized.split("/")[0] === "ctx";
+  };
   for (const file of sources) {
-    const original = path.relative(card.workdir, file);
-    const target = /^[\x00-\x7f]*$/.test(original) ? original : "f" + String(counter++).padStart(3, "0") + path.extname(original);
+    const original = path.relative(card.workdir, file).replaceAll("\\", "/");
+    const plain = /^[\x00-\x7f]*$/.test(original) && !reserved(original);
+    const target = plain ? original : "f" + String(counter++).padStart(3, "0") + path.extname(original);
     for (const directory of [ws, base]) {
       const output = path.join(directory, target);
       fs.mkdirSync(path.dirname(output), { recursive: true });
@@ -107,11 +122,13 @@ function copyInputs(card, id) {
     fs.copyFileSync(source, path.join(contextDir, target));
     entries.push({ path: sourceFile, ws_path: path.join("ctx", target) });
   }
-  fs.writeFileSync(path.join(ws, "PATHMAP.json"), JSON.stringify(maps, null, 2) + "\n", "utf8");
+  const pathMapText = JSON.stringify(maps, null, 2) + "\n";
+  fs.writeFileSync(path.join(ws, "PATHMAP.json"), pathMapText, "utf8");
+  fs.writeFileSync(path.join(base, "PATHMAP.json"), pathMapText, "utf8");
+  fs.writeFileSync(path.join(task, "PATHMAP.json"), pathMapText, "utf8");
   store.updateStatus(id, { original_hashes: hashes, files: entries });
 }
 
-// 组装给成员的任务提示词。
 function buildPrompt(card, id) {
   const ws = path.join(store.taskDir(id), "ws");
   const map = JSON.parse(fs.readFileSync(path.join(ws, "PATHMAP.json"), "utf8"));
@@ -124,6 +141,7 @@ function buildPrompt(card, id) {
     }
   }
   const labor = card.role === "labor";
+  const cliExecutable = Boolean(cfg.models[card.model]?.cli_model) && ["member", "think"].includes(card.role) && Array.isArray(card.write_domain) && card.write_domain.length > 0;
   return [
     "你是 agent-team 的 " + card.role + " 角色。",
     "原工作目录（只读，可查阅）：" + card.workdir,
@@ -131,11 +149,19 @@ function buildPrompt(card, id) {
     "目标：" + card.goal,
     "验收：" + card.acceptance,
     "可改文件映射：" + JSON.stringify(map),
+    card.output_format
+      ? "交付格式：" + (card.output_file || "result.md") + " 必须是合法的 " + card.output_format.toUpperCase() + "（UTF-8）"
+        + (card.required_fields?.length ? "，每条记录都要有字段 " + card.required_fields.join("、") : "") + "；派活桥会自动检查，不合格会被打回。"
+      : "",
+    card.format_feedback ? "上一次交回的结果没通过格式检查：" + card.format_feedback + "。这次务必按交付格式重交。" : "",
+    "需要在原工作目录找文件时，只进任务目标里点名的子目录，不要递归扫描整个目录。",
     "参考文件内容：" + context,
     labor
       ? "你是 labor，可在 ws 里实际运行验收命令；必须把运行的命令和真实输出贴进 ws/result.md，再修改允许的文件。"
-      : "你是只读角色，禁止修改任何文件，禁止再派子任务。",
-    labor
+      : cliExecutable
+        ? "你是命令行执行角色，可以在 ws 里读文件、运行命令、修改文件来完成任务；把运行的命令和真实输出、改了哪些文件写进 ws/result.md。"
+        : "你是只读角色，禁止修改任何文件，禁止再派子任务。",
+    labor || cliExecutable
       ? "所有结果写入 ws/result.md，最多 30 行；不要编造数据。"
       : "直接在最终回复里给出结论（最多 30 行），不要写文件；不要编造数据。"
   ].join("\n");
@@ -173,25 +199,26 @@ function runProcess(command, args, options, deadline) {
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"]
     }, resolved.options));
+    if (options.statusTaskId && child.pid) store.updateStatus(options.statusTaskId, { worker_pid: child.pid });
     let output = "";
     let errorOutput = "";
     let timedOut = false;
-    child.stdout.on("data", (data) => { output += data; });
-    child.stderr.on("data", (data) => { errorOutput += data; });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killProcessTree(child.pid);
-    }, deadline);
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
-    });
+    const CAP = 4 * 1024 * 1024;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
+    const appendError = (text) => {
+      errorOutput += text;
+      if (errorOutput.length > CAP) errorOutput = errorOutput.slice(-CAP);
+    };
+    const timer = setTimeout(() => { timedOut = true; killProcessTree(child.pid); }, deadline);
+    child.stdout.on("data", (data) => { output += stdoutDecoder.write(data); });
+    child.stderr.on("data", (data) => { appendError(stderrDecoder.write(data)); });
+    child.on("error", (error) => { clearTimeout(timer); reject(error); });
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      if (timedOut) {
-        reject(Object.assign(new Error("timeout"), { timeout: true }));
-        return;
-      }
+      output += stdoutDecoder.end();
+      appendError(stderrDecoder.end());
+      if (timedOut) { reject(Object.assign(new Error("timeout"), { timeout: true })); return; }
       resolve({ code, signal, out: output, err: errorOutput });
     });
     child.stdin.on("error", () => {});
@@ -199,8 +226,7 @@ function runProcess(command, args, options, deadline) {
   });
 }
 
-// Claude 在独立目录里跑（默认在 runtime_root 下），避免读到工作区上层的项目说明文件。
-function prepareClaudeWorkspace(id) {
+function stageClaudeCopy(id) {
   const source = path.join(store.taskDir(id), "ws");
   const target = path.join(cfg.backends.claude.ws_root, id);
   fs.rmSync(target, { recursive: true, force: true });
@@ -287,6 +313,22 @@ function runHttpTool(call, card, sources, files) {
   return output;
 }
 
+// 解析命令行执行器的 JSON 输出（Claude Code 风格的 --output-format json）：取最后一个 type=result 元素。
+function parseCliOutput(stdout) {
+  let data;
+  try { data = JSON.parse(stdout); } catch (error) { fail("cli output is not JSON: " + String(error.message || error)); }
+  const list = Array.isArray(data) ? data : [data];
+  const last = list.filter((item) => item && item.type === "result").pop();
+  if (!last) fail("cli output has no result element");
+  if (last.is_error) fail("cli error: " + (typeof last.result === "string" ? last.result : JSON.stringify(last.result)));
+  return {
+    text: typeof last.result === "string" ? last.result : "",
+    cost: last.total_cost_usd,
+    cache_read_input_tokens: last.usage?.cache_read_input_tokens,
+    cache_creation_input_tokens: last.usage?.cache_creation_input_tokens
+  };
+}
+
 // 按模型后端调用成员。
 async function callBackend(card, id, prompt) {
   const model = cfg.models[card.model];
@@ -294,6 +336,17 @@ async function callBackend(card, id, prompt) {
   const ws = path.join(task, "ws");
   const deadline = (Number(card.deadline_min) || 30) * 60000;
   if (!model) fail("unknown model");
+  // 配了 cli_model 的模型（lead 角色除外）：不论派成什么角色，都用命令行执行器在任务副本里真实执行；
+  // 失败如实报失败，不退回纯对话。
+  if (model.cli_model && card.role !== "lead") {
+    const cli = cfg.backends.cli;
+    if (!cli.command) fail("backends.cli.command not configured (needed by cli_model " + model.cli_model + ")");
+    const args = cli.args.map((item) => item.replaceAll("{model}", model.cli_model));
+    const preface = cli.preface ? cli.preface + "\n" : "";
+    const result = await runProcess(cli.command, args, { cwd: ws, input: preface + prompt, statusTaskId: id }, deadline);
+    if (result.code !== 0) fail("cli exit " + result.code + ": " + String(result.err || "").slice(0, 500));
+    return parseCliOutput(result.out);
+  }
   if (model.backend === "codex") {
     const codex = cfg.backends.codex;
     const executable = codexCommand();
@@ -302,20 +355,20 @@ async function callBackend(card, id, prompt) {
     const sandbox = card.role === "labor" ? codex.labor_sandbox : codex.readonly_sandbox;
     const effort = card.effort || model.effort || codex.default_effort || "high";
     const args = ["exec", "-m", model.upstream, "-c", "project_doc_max_bytes=0", "-c", "model_reasoning_effort=\"" + effort + "\"", "-s", sandbox, "-C", ws, "--skip-git-repo-check", "--ephemeral", ...codex.extra_args, "-o", output, "-"];
-    const result = await runProcess(executable, args, { cwd: ws, input: prompt }, deadline);
+    const result = await runProcess(executable, args, { cwd: ws, input: prompt, statusTaskId: id }, deadline);
     if (result.code !== 0) fail("codex exit " + result.code + (result.err ? ": " + result.err.trim() : ""));
     return { text: fs.existsSync(output) ? fs.readFileSync(output, "utf8") : result.out };
   }
   if (model.backend === "claude") {
     const claude = cfg.backends.claude;
-    const external = prepareClaudeWorkspace(id);
+    const external = stageClaudeCopy(id);
     const args = [...claude.args_prefix, "-p", "--model", model.upstream, "--output-format", "json", "--setting-sources", claude.setting_sources, "--disallowedTools", "Task,Agent", "--system-prompt", "你是 agent-team 的执行成员，只使用任务副本和明确工具完成任务。"];
     if (card.role === "labor") {
       args.push("--permission-mode", claude.labor_permission_mode, "--allowedTools", claude.labor_tools);
     } else {
       args.push("--allowedTools", claude.readonly_tools);
     }
-    const result = await runProcess(claude.command, args, { cwd: external, input: prompt }, deadline);
+    const result = await runProcess(claude.command, args, { cwd: external, input: prompt, statusTaskId: id }, deadline);
     syncClaudeWorkspace(id, external);
     if (result.code !== 0) fail("claude exit " + result.code + (result.err ? ": " + result.err.trim() : ""));
     const json = JSON.parse(result.out);
@@ -430,31 +483,141 @@ function writeDomainBytes(card) {
   }, 0);
 }
 
-// 执行一个任务；主模型失败时按 fallback 换模型重跑一次。
+// 交付格式检查。返回错误说明，合格返回 null。
+const GARBLED = /锟斤拷|\uFFFD|�/g;
+function checkOutput(card, id) {
+  const writable = card.role === "labor" || (Boolean(cfg.models[card.model]?.cli_model) && ["member", "think"].includes(card.role) && Array.isArray(card.write_domain) && card.write_domain.length > 0);
+  if (!writable) return null;
+  const ws = path.join(store.taskDir(id), "ws");
+  const relative = card.output_file || "result.md";
+  const file = path.resolve(ws, relative);
+  if (!isInside(file, ws) || file === path.resolve(ws)) return "交付文件路径越界：" + relative;
+  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return "没有交付文件 " + relative;
+  const text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+  if (!text.trim()) return "交付文件 " + relative + " 是空的";
+  const garbled = (text.match(GARBLED) || []).length;
+  if (garbled >= 3) return "交付文件有 " + garbled + " 处乱码（编码不是 UTF-8）";
+  if (/[\u4e00-\u9fff]/.test(card.goal || "") && /\?{4,}/.test(text) && !/[\u4e00-\u9fff]/.test(text)) return "中文都变成了问号（编码不是 UTF-8）";
+  if (card.output_format === "md") return null;
+  let records;
+  if (card.output_format === "json") {
+    try { const data = JSON.parse(text); records = Array.isArray(data) ? data : [data]; }
+    catch (error) { return relative + " 不是合法 JSON：" + String(error.message).slice(0, 120); }
+  } else {
+    records = [];
+    const lines = text.split(/\r?\n/).filter((line) => line.trim());
+    for (let index = 0; index < lines.length; index += 1) {
+      try { records.push(JSON.parse(lines[index])); }
+      catch { return relative + " 第 " + (index + 1) + " 行不是合法 JSON：" + lines[index].slice(0, 80); }
+    }
+  }
+  for (const field of card.required_fields || []) {
+    const missing = records.findIndex((item) => !item || typeof item !== "object" || !(field in item));
+    if (missing >= 0) return "第 " + (missing + 1) + " 条记录缺字段 " + field + "（共 " + records.length + " 条）";
+  }
+  return null;
+}
+
+// 打回重做前清空副本，免得上一次的残留文件被当成新结果。
+function resetWorkspace(id) {
+  const task = store.taskDir(id);
+  const ws = path.join(task, "ws");
+  const base = path.join(task, "base");
+  const contextBackup = path.join(task, ".ctx-reset");
+  fs.rmSync(contextBackup, { recursive: true, force: true });
+  const oldContext = path.join(ws, "ctx");
+  if (fs.existsSync(oldContext)) {
+    for (const file of listFiles(oldContext)) {
+      const relative = path.relative(oldContext, file);
+      const output = path.join(contextBackup, relative);
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.copyFileSync(file, output);
+    }
+  }
+  fs.rmSync(ws, { recursive: true, force: true });
+  fs.mkdirSync(ws, { recursive: true });
+  if (fs.existsSync(base)) {
+    for (const file of listFiles(base)) {
+      const relative = path.relative(base, file);
+      const output = path.join(ws, relative);
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.copyFileSync(file, output);
+    }
+  }
+  if (fs.existsSync(contextBackup)) {
+    for (const file of listFiles(contextBackup)) {
+      const relative = path.relative(contextBackup, file);
+      const output = path.join(ws, "ctx", relative);
+      fs.mkdirSync(path.dirname(output), { recursive: true });
+      fs.copyFileSync(file, output);
+    }
+  }
+  fs.rmSync(contextBackup, { recursive: true, force: true });
+}
+
+async function waitForDomain(card, id) {
+  if (card.role !== "labor") return;
+  const { findOverlap } = require("./bridge.cjs");
+  const limit = Date.now() + 2 * 60 * 60 * 1000 + 60000;
+  let blocker = findOverlap(card, id);
+  while (blocker) {
+    store.updateStatus(id, { status: "waiting", blocked_by: blocker, runner_pid: process.pid });
+    if (Date.now() > limit) fail("write_domain wait timeout: 等了 90 分钟，" + blocker + " 仍占着写域");
+    await new Promise((resolve) => setTimeout(resolve, Number(process.env.AGENT_TEAM_WAIT_POLL_MS) || 15000));
+    blocker = findOverlap(card, id);
+  }
+}
+
+
+// 执行一个任务：先排队等写域，再复制输入、调用后端；格式检查不合格打回一次；主模型失败时按 fallback 换模型重跑一次。
 async function execute(id, forced) {
   const task = store.taskDir(id);
   const card = store.readJson(path.join(task, "card.json"), null);
   if (!card) fail("card missing");
   if (forced) card.model = forced;
-  store.updateStatus(id, { status: "running", model: card.model, backend: cfg.models[card.model]?.backend });
   const started = Date.now();
+  if (!forced) {
+    try { await waitForDomain(card, id); }
+    catch (error) {
+      store.updateStatus(id, { status: "failed", error: String(error.message || error), secs: (Date.now() - started) / 1000 });
+      store.appendLedger({ task_id: id, role: card.role, model: card.model, status: "failed", secs: (Date.now() - started) / 1000, changed_files: 0, primary_error: String(error.message || error), error: String(error.message || error) });
+      return;
+    }
+  }
+  store.updateStatus(id, { status: "running", model: card.model, backend: cfg.models[card.model]?.backend, runner_pid: process.pid, blocked_by: null });
   try {
     copyInputs(card, id);
   } catch (error) {
     // 复制失败也要落状态，否则任务永远停在 running。
-    fs.appendFileSync(path.join(task, "log.txt"), String(error.stack || error) + "\n", "utf8");
-    store.updateStatus(id, { status: "failed", error: "copy inputs: " + String(error.message || error), secs: (Date.now() - started) / 1000 });
-    store.appendLedger({ task_id: id, role: card.role, model: card.model, status: "failed", secs: (Date.now() - started) / 1000, changed_files: 0, primary_error: "copy inputs: " + String(error.message || error) });
+    const safeError = scrubSecrets(String(error.stack || error));
+    const safeMessage = scrubSecrets(String(error.message || error));
+    fs.appendFileSync(path.join(task, "log.txt"), safeError + "\n", "utf8");
+    store.updateStatus(id, { status: "failed", error: "copy inputs: " + safeMessage, secs: (Date.now() - started) / 1000 });
+    store.appendLedger({ task_id: id, role: card.role, model: card.model, status: "failed", secs: (Date.now() - started) / 1000, changed_files: 0, primary_error: "copy inputs: " + safeMessage });
     return;
   }
   const prompt = buildPrompt(card, id);
   fs.writeFileSync(path.join(task, "prompt.md"), prompt, "utf8");
   try {
     const returned = await callBackend(card, id, prompt);
-    if (card.role !== "labor") restoreReadOnly(id);
+    const writable = card.role === "labor" || (cfg.models[card.model]?.cli_model && ["member", "think"].includes(card.role) && Array.isArray(card.write_domain) && card.write_domain.length > 0);
+    if (!writable) restoreReadOnly(id);
     const workspaceResult = path.join(task, "ws", "result.md");
     if (!fs.existsSync(workspaceResult)) fs.writeFileSync(workspaceResult, returned.text || "", "utf8");
     fs.copyFileSync(workspaceResult, path.join(task, "result.md"));
+    if (card.output_format && writable) {
+      const problem = checkOutput(card, id);
+      if (problem && !card.format_feedback) {
+        const seconds = (Date.now() - started) / 1000;
+        store.appendLedger({ task_id: id, role: card.role, model: card.model, backend: cfg.models[card.model]?.backend, status: "format_retry", secs: seconds, changed_files: 0, error: problem });
+        fs.appendFileSync(path.join(task, "log.txt"), "format check failed, retry once: " + problem + "\n", "utf8");
+        const saved = store.readJson(path.join(task, "card.json"), card);
+        store.writeJson(path.join(task, "card.json"), Object.assign(saved, { format_feedback: problem }));
+        resetWorkspace(id);
+        return execute(id, forced);
+      }
+      if (problem) fail("output format check failed: " + problem);
+    }
     makeDiff(id);
     const changed = changedFiles(id);
     const seconds = (Date.now() - started) / 1000;
@@ -462,21 +625,26 @@ async function execute(id, forced) {
     store.appendLedger({ task_id: id, role: card.role, model: card.model, backend: cfg.models[card.model]?.backend, status: "done", secs: seconds, tokens: returned.tokens, cost: returned.cost, changed_files: changed.length, primary_error: store.readJson(path.join(task, "status.json"), {}).primary_error || null });
   } catch (error) {
     const fallback = cfg.fallback[card.model];
-    if (fallback && !forced && writeDomainBytes(card) < 100000) {
-      const primaryError = String(error.stack || error);
+    if (fallback && !forced && !cfg.models[card.model]?.cli_model && writeDomainBytes(card) < 100000) {
+      const primaryError = scrubSecrets(String(error.stack || error));
       store.updateStatus(id, { fallback_from: card.model, primary_error: primaryError });
-      fs.writeFileSync(path.join(task, "log.txt"), primaryError + "\n", "utf8");
+      store.appendLedger({ task_id: id, role: card.role, model: card.model, backend: cfg.models[card.model]?.backend, status: "failed", secs: (Date.now() - started) / 1000, changed_files: 0, primary_error: primaryError, error: primaryError });
+      // 日志追加（不覆盖前面的记录）；回退前把副本恢复到派单时基线，不带着上一个模型改了一半的文件。
+      fs.appendFileSync(path.join(task, "log.txt"), primaryError + "\n==== fallback to " + fallback + " ====\n", "utf8");
+      resetWorkspace(id);
       return execute(id, fallback);
     }
     const status = error.timeout ? "timeout" : "failed";
     const seconds = (Date.now() - started) / 1000;
-    const primaryError = store.readJson(path.join(task, "status.json"), {}).primary_error || null;
-    fs.appendFileSync(path.join(task, "log.txt"), String(error.stack || error) + "\n", "utf8");
-    store.updateStatus(id, { status, error: String(error.message || error), secs: seconds, primary_error: primaryError });
-    store.appendLedger({ task_id: id, role: card.role, model: card.model, backend: cfg.models[card.model]?.backend, status, secs: seconds, tokens: null, cost: null, changed_files: 0, primary_error: primaryError });
+    const message = scrubSecrets(String(error.message || error)).slice(0, 500);
+    const previous = store.readJson(path.join(task, "status.json"), {}) || {};
+    const primaryError = scrubSecrets(previous.primary_error || message);
+    fs.appendFileSync(path.join(task, "log.txt"), scrubSecrets(String(error.stack || error)) + "\n", "utf8");
+    store.updateStatus(id, { status, error: message, secs: seconds, primary_error: primaryError });
+    store.appendLedger({ task_id: id, role: card.role, model: card.model, backend: cfg.models[card.model]?.backend, status, secs: seconds, tokens: null, cost: null, changed_files: 0, primary_error: primaryError, error: message });
   }
 }
 
 if (require.main === module) execute(process.argv[2]).catch((error) => { console.error(error.stack); process.exitCode = 1; });
 
-module.exports = { execute, copyInputs, safeAbs, canonicalPath, sha, buildPrompt, latestExe, codexCommand, childEnv, runProcess, killProcessTree, makeDiff, changedFiles, restoreReadOnly, httpCredential, httpEndpoint, runHttpTool, listFiles };
+module.exports = { execute, copyInputs, safeAbs, canonicalPath, sha, buildPrompt, latestExe, codexCommand, childEnv, runProcess, killProcessTree, makeDiff, changedFiles, restoreReadOnly, httpCredential, httpEndpoint, runHttpTool, listFiles, checkOutput, waitForDomain, resetWorkspace, parseCliOutput };
